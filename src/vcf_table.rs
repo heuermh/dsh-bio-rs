@@ -142,6 +142,13 @@ impl VcfTable {
         let filters = record.filters();
         let info = record.info();
         let samples = record.samples();
+        let sample_keys = samples.keys();
+        let sample_values: Vec<_> =
+            if self.sample_indices.is_empty() || self.format_fields.is_empty() {
+                Vec::new()
+            } else {
+                samples.iter().collect()
+            };
 
         let mut row: Vec<ToSqlOutput<'_>> =
             Vec::with_capacity(8 + self.info_columns.len() + self.sample_columns.len());
@@ -186,7 +193,7 @@ impl VcfTable {
         row.push(failed);
 
         self.push_info_values(info.as_ref(), &mut row);
-        self.push_sample_values(samples.as_ref(), &mut row)?;
+        self.push_sample_values(&sample_keys, &sample_values, &mut row)?;
 
         appender.append_row(appender_params_from_iter(row))?;
         Ok(())
@@ -211,27 +218,25 @@ impl VcfTable {
     /// is NULL
     fn push_sample_values<'r>(
         &self,
-        samples: &'r str,
+        keys: &vcf::record::samples::Keys<'r>,
+        samples: &'r [vcf::record::samples::Sample<'_>],
         row: &mut Vec<ToSqlOutput<'r>>,
     ) -> Result<(), Box<dyn Error>> {
         if self.sample_indices.is_empty() || self.format_fields.is_empty() {
             return Ok(());
         }
 
-        let keys = samples.split('\t').next().unwrap_or_default();
-        let key_count = keys.split(':').count();
-        let gt_first = keys.split(':').next() == Some(GT);
+        // missing (".") or absent keys parse as no keys, but still allow one (missing) value
+        let key_count = keys.iter().count().max(1);
+        let gt_first = keys.iter().next() == Some(GT);
 
         for &sample_index in &self.sample_indices {
-            let sample = samples
-                .split('\t')
-                .nth(1 + sample_index)
-                .unwrap_or_default();
+            let sample = samples.get(sample_index).map_or("", |s| s.as_ref());
             if sample.split(':').count() > key_count {
-                return Err(format!("too many genotype fields in {}", samples).into());
+                return Err(format!("too many genotype fields in {}", sample).into());
             }
             for field in &self.format_fields {
-                let key_index = keys.split(':').position(|key| key == field);
+                let key_index = keys.iter().position(|key| key == field);
                 let value = key_index.and_then(|k| sample.split(':').nth(k).map(|v| (k, v)));
                 row.push(match value {
                     Some((0, gt)) if gt_first => text(gt),
